@@ -10,6 +10,15 @@ authors = [
     { name = "Weijie Yin", email = "wyin34@wisc.edu" },
 ]
 requires-python = ">=3.12"
+dependencies = [
+    "huggingface-hub>=2.6.0",
+    "numpy>=2.5.5",
+    "pillow>=13.0.0",
+    "scipy>=1.18.1",
+    "torch>=2.15.0",
+    "torchvision>=0.29.2",
+    "transformers>=5.26.0",
+]
 
 [tool.uv.workspace]
 members = [
