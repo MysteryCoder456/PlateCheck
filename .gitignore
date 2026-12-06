@@ -224,3 +224,5 @@ __marimo__/
 /data/
 notebooks/models/
 notebooks/data/
+
+.DS_Store
