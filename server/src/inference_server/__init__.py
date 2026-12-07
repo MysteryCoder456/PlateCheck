@@ -1,100 +1,132 @@
-import io
-import json
-from pathlib import Path
-from typing import Any
+"""PlateCheck's local photo-to-nutrition API."""
 
-from fastapi import FastAPI
-from PIL import Image
+import base64
+import io
+import os
+from contextlib import ExitStack, asynccontextmanager
+from pathlib import Path
+from threading import Lock
+
+from fastapi import FastAPI, HTTPException, Request
+from PIL import Image, ImageOps, UnidentifiedImageError
 from plate_check import mass_regressor, segmentation
 from pydantic import Base64Bytes, BaseModel
 
+from .fooddata import FoodReference, load_catalog
+
 
 class NutritionItem(BaseModel):
-    """
-    Represents a single nutrition item.
-    Contains the item's name and macronutrient quantities in grams.
-    """
-
     name: str
-    quantity: float
-    protein: float
-    carbs: float
-    fat: float
+    quantity: float  # grams
+    area_fraction: float
+    # Totals for this item's quantity. An unidentified food has no nutrient estimate.
+    kcal: float | None
+    protein: float | None
+    carbs: float | None
+    fat: float | None
 
 
 class CalculateRequest(BaseModel):
-    """
-    Represents a request to calculate the macros of food in an image.
-    Image must be a base64-encoded PNG image.
-    """
-
-    image: Base64Bytes
+    image: Base64Bytes  # Base64 PNG (JPEG is accepted as well).
 
 
 class CalculateResponse(BaseModel):
-    """
-    Represents the response to a macro calculation request.
-    Contains a list of items along with their macronutrients.
-    """
-
     items: list[NutritionItem]
+    total_mass_g: float
+    overlay_png: str
+    catalog: dict[str, FoodReference]
 
 
-# Illustrative sample values, not model predictions. All quantities are in grams,
-# and macros are totals for the item's quantity.
-PREVIEW_ITEMS = [
-    NutritionItem(name="Grilled chicken", quantity=120, protein=37.2, carbs=0, fat=4.3),
-    NutritionItem(name="White rice", quantity=160, protein=4.3, carbs=45.1, fat=0.5),
-    NutritionItem(name="Broccoli", quantity=80, protein=1.9, carbs=5.8, fat=0.3),
-    NutritionItem(name="Avocado", quantity=50, protein=1.0, carbs=4.3, fat=7.4),
-    NutritionItem(name="Egg", quantity=50, protein=6.5, carbs=0.6, fat=5.5),
-]
+CATALOG = load_catalog()
+MAX_IMAGE_BYTES = 20 * 1024 * 1024
+MAX_PIXELS = 50_000_000
 
-CACHE_PATH = Path(__file__).parents[3] / ".cache"
-MACRO_DATA_PATH = Path(__file__).parent / "foodseg103_nutrition.json"
 
-seg_model_dir = segmentation.download_weights(CACHE_PATH)
-macro_data: dict[str, Any] = json.loads(MACRO_DATA_PATH.read_text())  # pyright: ignore[reportExplicitAny, reportAny]
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    device = os.getenv("PLATECHECK_DEVICE") or None
+    local_dir = os.getenv("PLATECHECK_C1_DIR")
+    if local_dir:
+        model_dir = Path(local_dir)
+    else:
+        cache = Path("models")
+        model_dir = cache / segmentation.HF_SUBFOLDER
+        if not all(
+            (model_dir / file).is_file()
+            for file in ("config.json", "model.safetensors")
+        ):
+            model_dir = segmentation.download_weights(cache)
+    with ExitStack() as stack:
+        app.state.segmenter = stack.enter_context(
+            segmentation.FoodSegmenter(model_dir, device=device)
+        )
+        app.state.regressor = stack.enter_context(
+            mass_regressor.FoodMassRegressor(device=device)
+        )
+        app.state.inference_lock = Lock()
+        yield
 
-app = FastAPI()
+
+app = FastAPI(title="PlateCheck", lifespan=lifespan)
 
 
 @app.get("/")
-async def root():
+def root():
     return "Hello, PlateCheck"
 
 
+def decode_photo(data: bytes) -> Image.Image:
+    if len(data) > MAX_IMAGE_BYTES:
+        raise HTTPException(413, "Choose a photo smaller than 20 MiB.")
+    try:
+        with Image.open(io.BytesIO(data)) as photo:
+            if photo.format not in {"PNG", "JPEG"}:
+                raise HTTPException(422, "Choose a valid JPEG or PNG photo.")
+            if photo.width * photo.height > MAX_PIXELS:
+                raise HTTPException(413, "Choose a photo under 50 megapixels.")
+            return ImageOps.exif_transpose(photo).convert("RGB")
+    except Image.DecompressionBombError as exc:
+        raise HTTPException(413, "Choose a photo under 50 megapixels.") from exc
+    except (UnidentifiedImageError, OSError, ValueError) as exc:
+        raise HTTPException(
+            422, "Could not read this photo. Choose a valid JPEG or PNG."
+        ) from exc
+
+
 @app.post("/calculate")
-async def calculate(request: CalculateRequest) -> CalculateResponse:
-    img_bytes = request.image
-    img = Image.open(io.BytesIO(img_bytes))
+def calculate(payload: CalculateRequest, request: Request) -> CalculateResponse:
+    image = decode_photo(payload.image)
+    # Limit the segmentation output map for phone photos. C2 pads the original
+    # aspect ratio in its own trained preprocessing routine.
+    small = image.copy()
+    small.thumbnail((1024, 1024), Image.Resampling.LANCZOS)
+    state = request.app.state
+    with state.inference_lock:
+        result = state.segmenter.segment(small)
+        total_mass = state.regressor.predict(image).grams
 
-    # Predict
-    with segmentation.FoodSegmenter(seg_model_dir) as seg:
-        seg_res = seg.segment(img)
-    with mass_regressor.FoodMassRegressor() as reg:
-        img_resized = img.resize((640, 640))
-        reg_res = reg.predict(img_resized)
-
-    total_weight = reg_res.grams
-    items: list[NutritionItem] = []
-
-    for food, frac in seg_res.area_fractions.items():
-        data: dict[str, float] = macro_data["foods"].get(food) or {}  # pyright: ignore[reportAny]
-        print(food, data)
-
-        quantity = frac * total_weight
-        protein = float(data.get("protein", 0)) / 100 * quantity
-        carbs = float(data.get("carbs", 0)) / 100 * quantity
-        fat = float(data.get("fat", 0)) / 100 * quantity
-
-        item = NutritionItem(
-            name=food,
-            quantity=quantity,
-            protein=protein,
-            carbs=carbs,
-            fat=fat,
+    items = []
+    for name, fraction in result.items():
+        grams = total_mass * fraction
+        ref = CATALOG[name].per_100g
+        scale = grams / 100
+        items.append(
+            NutritionItem(
+                name=name,
+                quantity=grams,
+                area_fraction=fraction,
+                kcal=ref.kcal * scale if ref else None,
+                protein=ref.protein_g * scale if ref else None,
+                carbs=ref.carbs_g * scale if ref else None,
+                fat=ref.fat_g * scale if ref else None,
+            )
         )
-        items.append(item)
 
-    return CalculateResponse(items=items)
+    buffer = io.BytesIO()
+    segmentation.overlay(small, result.mask).save(buffer, format="PNG")
+    return CalculateResponse(
+        items=items,
+        total_mass_g=total_mass,
+        overlay_png=base64.b64encode(buffer.getvalue()).decode("ascii"),
+        catalog=CATALOG,
+    )
