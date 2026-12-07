@@ -1,25 +1,13 @@
-# PlateCheck Python frontend prototype
+# PlateCheck frontend
 
-From the repository root:
+Follow the [local startup instructions](../README.md) to start the API and the Streamlit app.
 
-```bash
-uv sync
-uv run --package platecheck-frontend streamlit run frontend/app.py
-```
+Upload a top-down PNG or JPEG and select **Analyze photo**. The page shows the original photo, segmentation overlay, model-estimated plate mass and editable food portions. Review the original detections in the expander. Change a name or amount, or add and remove foods, to recalculate calories, protein, carbs and fat locally. The USDA references identify the representative food behind each estimate. Unidentified items retain their grams while the page marks nutrition as partial. A new photo starts a fresh review.
 
-The page previews a PNG/JPEG meal photo and displays clearly labeled sample nutrition data. Item amounts can be changed, added, or removed; totals update in the browser. The photo is not analyzed by a model.
+`platecheck_ui/client.py` sends the photo to the configured server. `platecheck_ui/nutrition.py` calculates totals from the reviewed portions. No model inference runs during food edits.
 
-## Code layout
+## Try the verified example
 
-- `app.py`: Streamlit controls and display only.
-- `platecheck_ui/models.py`: shared food-item and nutrition data structures.
-- `platecheck_ui/nutrition.py`: deterministic per-item and meal totals, independent of Streamlit.
-- `platecheck_ui/demo.py`: illustrative values used until real results are available.
+Select [this sample meal](tests/fixtures/dish_1561662054.png) in the uploader. The photo is from [Nutrition5k](https://github.com/google-research-datasets/Nutrition5k), Q. Thames et al., used under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The fixture is an overhead RGB image of dish 1561662054.
 
-The nutrition calculations have no UI dependency, so they can be reused when C1 segmentation and C2 mass prediction feed C3. Run the small calculation checks with `uv run --package platecheck-frontend python -m unittest discover -s frontend/tests`.
-
-## Next integration step
-
-Agree with the inference-server owner on units and response fields. The current server response has `name`, `quantity`, `protein`, `carbs`, and `fat`, but does not define whether these are per-item totals or per-gram values and does not include calories. Once that contract is fixed, add a separate adapter that converts the server response into `FoodItem` objects. Keep the Streamlit view and nutrition functions unchanged where possible.
-
-The current server defines `POST /calculate`, but its implementation raises `NotImplementedError`. The sample per-gram values in `platecheck_ui/demo.py` are for UI demonstration only and must not be used as a validated nutrition lookup.
+Use this training-split example to check that item grams sum to the plate estimate and that changing a portion updates energy and macros. Nutrition5k records 292 g and 419.44 kcal for this dish.
