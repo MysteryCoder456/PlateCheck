@@ -780,10 +780,14 @@ version = "0.1.0"
 source = { editable = "server" }
 dependencies = [
     { name = "fastapi", extra = ["standard"] },
+    { name = "plate-check" },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "fastapi", extras = ["standard"], specifier = ">=0.163.2" }]
+requires-dist = [
+    { name = "fastapi", extras = ["standard"], specifier = ">=0.163.2" },
+    { name = "plate-check", editable = "." },
+]
 
 [[package]]
 name = "itsdangerous"
@@ -1583,11 +1587,15 @@ name = "platecheck-frontend"
 version = "0.1.0"
 source = { virtual = "frontend" }
 dependencies = [
+    { name = "pillow" },
     { name = "streamlit" },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "streamlit", specifier = ">=1.39,<2" }]
+requires-dist = [
+    { name = "pillow", specifier = ">=13.0.0" },
+    { name = "streamlit", specifier = ">=1.67,<2" },
+]
 
 [[package]]
 name = "protobuf"
