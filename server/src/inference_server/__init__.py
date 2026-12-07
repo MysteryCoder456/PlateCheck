@@ -1,6 +1,7 @@
 import io
-import random
+import json
 from pathlib import Path
+from typing import Any
 
 from fastapi import FastAPI
 from PIL import Image
@@ -50,8 +51,11 @@ PREVIEW_ITEMS = [
 ]
 
 CACHE_PATH = Path(__file__).parents[3] / ".cache"
+MACRO_DATA_PATH = Path(__file__).parent / "foodseg103_nutrition.json"
 
 seg_model_dir = segmentation.download_weights(CACHE_PATH)
+macro_data: dict[str, Any] = json.loads(MACRO_DATA_PATH.read_text())  # pyright: ignore[reportExplicitAny, reportAny]
+
 app = FastAPI()
 
 
@@ -72,8 +76,25 @@ async def calculate(request: CalculateRequest) -> CalculateResponse:
         img_resized = img.resize((640, 640))
         reg_res = reg.predict(img_resized)
 
-    print(seg_res.area_fractions)
-    print(reg_res.grams)
+    total_weight = reg_res.grams
+    items: list[NutritionItem] = []
 
-    # TODO: fetch macro nutrient data
-    return CalculateResponse(items=[])
+    for food, frac in seg_res.area_fractions.items():
+        data: dict[str, float] = macro_data["foods"].get(food) or {}  # pyright: ignore[reportAny]
+        print(food, data)
+
+        quantity = frac * total_weight
+        protein = float(data.get("protein", 0)) / 100 * quantity
+        carbs = float(data.get("carbs", 0)) / 100 * quantity
+        fat = float(data.get("fat", 0)) / 100 * quantity
+
+        item = NutritionItem(
+            name=food,
+            quantity=quantity,
+            protein=protein,
+            carbs=carbs,
+            fat=fat,
+        )
+        items.append(item)
+
+    return CalculateResponse(items=items)
