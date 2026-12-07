@@ -1,9 +1,12 @@
-import random
+import io
+import json
+from pathlib import Path
+from typing import Any
 
 from fastapi import FastAPI
+from PIL import Image
+from plate_check import mass_regressor, segmentation
 from pydantic import Base64Bytes, BaseModel
-
-app = FastAPI()
 
 
 class NutritionItem(BaseModel):
@@ -47,6 +50,14 @@ PREVIEW_ITEMS = [
     NutritionItem(name="Egg", quantity=50, protein=6.5, carbs=0.6, fat=5.5),
 ]
 
+CACHE_PATH = Path(__file__).parents[3] / ".cache"
+MACRO_DATA_PATH = Path(__file__).parent / "foodseg103_nutrition.json"
+
+seg_model_dir = segmentation.download_weights(CACHE_PATH)
+macro_data: dict[str, Any] = json.loads(MACRO_DATA_PATH.read_text())  # pyright: ignore[reportExplicitAny, reportAny]
+
+app = FastAPI()
+
 
 @app.get("/")
 async def root():
@@ -54,7 +65,36 @@ async def root():
 
 
 @app.post("/calculate")
-async def calculate(_request: CalculateRequest) -> CalculateResponse:
-    num = random.randrange(len(PREVIEW_ITEMS))
-    items = random.sample(PREVIEW_ITEMS, k=num)
+async def calculate(request: CalculateRequest) -> CalculateResponse:
+    img_bytes = request.image
+    img = Image.open(io.BytesIO(img_bytes))
+
+    # Predict
+    with segmentation.FoodSegmenter(seg_model_dir) as seg:
+        seg_res = seg.segment(img)
+    with mass_regressor.FoodMassRegressor() as reg:
+        img_resized = img.resize((640, 640))
+        reg_res = reg.predict(img_resized)
+
+    total_weight = reg_res.grams
+    items: list[NutritionItem] = []
+
+    for food, frac in seg_res.area_fractions.items():
+        data: dict[str, float] = macro_data["foods"].get(food) or {}  # pyright: ignore[reportAny]
+        print(food, data)
+
+        quantity = frac * total_weight
+        protein = float(data.get("protein", 0)) / 100 * quantity
+        carbs = float(data.get("carbs", 0)) / 100 * quantity
+        fat = float(data.get("fat", 0)) / 100 * quantity
+
+        item = NutritionItem(
+            name=food,
+            quantity=quantity,
+            protein=protein,
+            carbs=carbs,
+            fat=fat,
+        )
+        items.append(item)
+
     return CalculateResponse(items=items)

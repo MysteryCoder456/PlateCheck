@@ -11,7 +11,6 @@ Preprocessing here must stay identical to the notebook's `eval_tf` / `load_squar
 
 from __future__ import annotations
 
-import gc
 import io
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -24,6 +23,8 @@ import torch
 import torchvision
 from PIL import Image
 from torch import nn
+
+from plate_check._device import default_device, release_device_memory
 
 # The best-epoch checkpoint from the notebook, stored in Git LFS next to this file.
 DEFAULT_CHECKPOINT = Path(str(resources.files(__package__).joinpath("c2_best.pt")))
@@ -55,14 +56,6 @@ def build_model() -> nn.Module:
     model = torchvision.models.resnet18(weights=None)
     model.fc = nn.Linear(model.fc.in_features, 1)
     return model
-
-
-def default_device() -> str:
-    if torch.cuda.is_available():
-        return "cuda"
-    if torch.backends.mps.is_available():
-        return "mps"
-    return "cpu"
 
 
 class FoodMassRegressor:
@@ -117,11 +110,7 @@ class FoodMassRegressor:
         if self._model is None:
             return
         self._model = None
-        gc.collect()
-        if self.device.type == "cuda":
-            torch.cuda.empty_cache()
-        elif self.device.type == "mps":
-            torch.mps.empty_cache()
+        release_device_memory(self.device)
 
     def __enter__(self) -> Self:
         return self
