@@ -14,11 +14,14 @@ import json
 from dataclasses import dataclass, field
 from importlib import resources
 from pathlib import Path
+from typing import Self
 
 import numpy as np
 import torch
 from PIL import Image
 from transformers import Mask2FormerForUniversalSegmentation, Mask2FormerImageProcessor
+
+from plate_check._device import default_device, release_device_memory
 
 # Hugging Face location of the checkpoint, pinned to an exact commit so every
 # teammate (and Colab) loads the same weights.
@@ -30,7 +33,9 @@ INPUT_SIZE = 512  # the proposal's C1 input: 3 x 512 x 512
 BACKGROUND = 0
 
 FOODSEG103_LABELS: list[str] = json.loads(
-    resources.files("plate_check").joinpath("foodseg103_labels.json").read_text(encoding="utf-8")
+    resources.files(__package__)
+    .joinpath("foodseg103_labels.json")
+    .read_text(encoding="utf-8")
 )
 
 # The checkpoint's output index k means FoodSeg103 class CHECKPOINT_TO_FOODSEG[k].
@@ -52,7 +57,9 @@ class SegmentationResult:
 
     mask: np.ndarray  # H x W, FoodSeg103 class id per pixel (0 = background)
     pixel_counts: dict[str, int] = field(default_factory=dict)  # food labels only
-    area_fractions: dict[str, float] = field(default_factory=dict)  # sums to 1 over food
+    area_fractions: dict[str, float] = field(
+        default_factory=dict
+    )  # sums to 1 over food
 
     @property
     def food_pixels(self) -> int:
@@ -81,9 +88,15 @@ def download_weights(local_dir: str | Path) -> Path:
 class FoodSegmenter:
     """Frozen FoodSeg103 segmenter.
 
-    >>> seg = FoodSegmenter("models/foodseg103_mask2former")
+    >>> seg = FoodSegmenter(download_weights(".cache"))
     >>> result = seg.segment(Image.open("rgb.png"))
     >>> result.items()[:3]
+
+    Holds a model on the chosen device until `close()` is called. Use it as a
+    context manager to release the model (and any GPU memory) automatically:
+
+    >>> with FoodSegmenter(model_dir, device="cpu") as seg:
+    ...     fractions = seg.segment(image).area_fractions
     """
 
     def __init__(
@@ -93,10 +106,13 @@ class FoodSegmenter:
         min_fraction: float = 0.01,
         drop_edge_food: bool = True,
     ) -> None:
-        self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
-        self.model = Mask2FormerForUniversalSegmentation.from_pretrained(model_dir).to(self.device).eval()
-        for p in self.model.parameters():
-            p.requires_grad_(False)
+        self.model_dir = Path(model_dir)
+        self.device = torch.device(device or default_device())
+        model = Mask2FormerForUniversalSegmentation.from_pretrained(self.model_dir)
+        model.requires_grad_(False)
+        self._model: Mask2FormerForUniversalSegmentation | None = model.to(
+            self.device
+        ).eval()
         self.processor = Mask2FormerImageProcessor(
             size={"height": INPUT_SIZE, "width": INPUT_SIZE},
             do_reduce_labels=False,
@@ -109,6 +125,37 @@ class FoodSegmenter:
         # frame edge. Food blobs that touch the border (other than the largest blob)
         # are treated as someone else's plate and set to background.
         self.drop_edge_food = drop_edge_food
+
+    # ------------------------------------------------------------------ lifecycle
+
+    @property
+    def model(self) -> Mask2FormerForUniversalSegmentation:
+        if self._model is None:
+            raise RuntimeError("FoodSegmenter has been closed")
+        return self._model
+
+    @property
+    def closed(self) -> bool:
+        return self._model is None
+
+    def close(self) -> None:
+        """Drop the model and free its device memory. Safe to call more than once."""
+        if self._model is None:
+            return
+        self._model = None
+        release_device_memory(self.device)
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    def __repr__(self) -> str:
+        state = "closed" if self.closed else f"device={self.device.type}"
+        return f"FoodSegmenter({self.model_dir.name}, {state})"
+
+    # ------------------------------------------------------------------ inference
 
     @torch.no_grad()
     def predict_mask(self, image: Image.Image) -> np.ndarray:
@@ -125,9 +172,19 @@ class FoodSegmenter:
         mask = self._clean(self.predict_mask(image))
         counts = np.bincount(mask.ravel(), minlength=len(FOODSEG103_LABELS))
         food_total = counts[1:].sum()
-        pixel_counts = {FOODSEG103_LABELS[c]: int(counts[c]) for c in np.nonzero(counts)[0] if c != BACKGROUND}
-        fractions = {name: float(n / food_total) for name, n in pixel_counts.items()} if food_total else {}
-        return SegmentationResult(mask=mask, pixel_counts=pixel_counts, area_fractions=fractions)
+        pixel_counts = {
+            FOODSEG103_LABELS[c]: int(counts[c])
+            for c in np.nonzero(counts)[0]
+            if c != BACKGROUND
+        }
+        fractions = (
+            {name: float(n / food_total) for name, n in pixel_counts.items()}
+            if food_total
+            else {}
+        )
+        return SegmentationResult(
+            mask=mask, pixel_counts=pixel_counts, area_fractions=fractions
+        )
 
     def _clean(self, mask: np.ndarray) -> np.ndarray:
         """1) optionally remove edge blobs from neighbouring plates; 2) drop labels below
@@ -170,6 +227,7 @@ def _drop_edge_blobs(mask: np.ndarray) -> np.ndarray:
 
 
 # ---------------------------------------------------------------- visualisation
+
 
 def _palette(n: int = len(FOODSEG103_LABELS), seed: int = 539) -> np.ndarray:
     rng = np.random.default_rng(seed)

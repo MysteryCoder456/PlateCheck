@@ -1,9 +1,11 @@
+import io
 import random
+from pathlib import Path
 
 from fastapi import FastAPI
+from PIL import Image
+from plate_check import mass_regressor, segmentation
 from pydantic import Base64Bytes, BaseModel
-
-app = FastAPI()
 
 
 class NutritionItem(BaseModel):
@@ -47,6 +49,11 @@ PREVIEW_ITEMS = [
     NutritionItem(name="Egg", quantity=50, protein=6.5, carbs=0.6, fat=5.5),
 ]
 
+CACHE_PATH = Path(__file__).parents[3] / ".cache"
+
+seg_model_dir = segmentation.download_weights(CACHE_PATH)
+app = FastAPI()
+
 
 @app.get("/")
 async def root():
@@ -54,7 +61,19 @@ async def root():
 
 
 @app.post("/calculate")
-async def calculate(_request: CalculateRequest) -> CalculateResponse:
-    num = random.randrange(len(PREVIEW_ITEMS))
-    items = random.sample(PREVIEW_ITEMS, k=num)
-    return CalculateResponse(items=items)
+async def calculate(request: CalculateRequest) -> CalculateResponse:
+    img_bytes = request.image
+    img = Image.open(io.BytesIO(img_bytes))
+
+    # Predict
+    with segmentation.FoodSegmenter(seg_model_dir) as seg:
+        seg_res = seg.segment(img)
+    with mass_regressor.FoodMassRegressor() as reg:
+        img_resized = img.resize((640, 640))
+        reg_res = reg.predict(img_resized)
+
+    print(seg_res.area_fractions)
+    print(reg_res.grams)
+
+    # TODO: fetch macro nutrient data
+    return CalculateResponse(items=[])
